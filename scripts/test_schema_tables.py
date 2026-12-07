@@ -1944,6 +1944,440 @@ def test_escaped_pointer_composition_renders_fields(macros: dict) -> None:
 # -----------------------------------------------------------
 
 
+def _requirement_cell(table: str, field: str) -> str | None:
+  """Return the Requirement cell of `field`'s row in a rendered table."""
+  match = re.search(
+    rf"^\| {re.escape(field)} \| .*? \| (.*?) \|", table, flags=re.MULTILINE
+  )
+  return match.group(1) if match else None
+
+
+def test_field_requirement_cells() -> None:
+  """The Requirement cell states the response rule, then request diffs."""
+  main = sys.modules["main"]
+  per_op = {"create": "omit", "update": "omit", "complete": "required"}
+  transition = {"transition": {"from": "required", "to": "omit"}}
+  cases = [
+    # (name, required_list, ucp_request, ucp_response, want)
+    ("required", ["f"], None, None, "**Required**"),
+    ("optional", [], None, None, "Optional"),
+    ("request_same_as_response", ["f"], "required", None, "**Required**"),
+    ("request_omit", ["f"], "omit", None, "**Required**; omitted in requests"),
+    (
+      "request_required",
+      [],
+      "required",
+      None,
+      "Optional; required in requests",
+    ),
+    (
+      "per_operation",
+      [],
+      per_op,
+      None,
+      "Optional; omitted on create & update, required on complete",
+    ),
+    (
+      "per_operation_all_equal",
+      ["f"],
+      {"create": "omit", "update": "omit", "complete": "omit"},
+      None,
+      "**Required**; omitted in requests",
+    ),
+    (
+      "per_operation_partial",
+      ["f"],
+      {"update": "optional"},
+      None,
+      "**Required**; optional on update",
+    ),
+    (
+      "transition",
+      ["f"],
+      {"update": transition},
+      None,
+      "**Required**; transitioning from required to omitted on update",
+    ),
+    ("read_key_ignored", ["f"], {"read": "omit"}, None, "**Required**"),
+    # ucp_response overrides the base requirement for responses only.
+    (
+      "response_required",
+      [],
+      "omit",
+      "required",
+      "**Required**; omitted in requests",
+    ),
+    (
+      "response_required_request_keeps_base",
+      [],
+      None,
+      "required",
+      "**Required**; optional in requests",
+    ),
+    (
+      "response_optional",
+      ["f"],
+      None,
+      "optional",
+      "Optional; required in requests",
+    ),
+    (
+      "response_omit",
+      ["f"],
+      None,
+      "omit",
+      "Omitted in responses; required in requests",
+    ),
+    (
+      "response_omit_per_operation",
+      [],
+      {"update": "omit", "complete": "omit"},
+      "omit",
+      "Omitted in responses; optional on create",
+    ),
+    ("omitted_everywhere", [], "omit", "omit", "Omitted in responses"),
+    (
+      "response_per_operation",
+      [],
+      None,
+      {"read": "required"},
+      "**Required**; optional in requests",
+    ),
+  ]
+  for name, required, request, response, want in cases:
+    got = main._field_requirement("f", request, required, response)
+    _check_eq(f"field_requirement[{name}]", got, want)
+
+
+def test_annotate_request_requirements() -> None:
+  """Resolved request views are folded back into the response view."""
+  main = sys.modules["main"]
+
+  def obj(required: list[str], **properties: dict) -> dict:
+    return {"type": "object", "required": required, "properties": properties}
+
+  leaf = {"type": "string"}
+  response = {
+    "$defs": {
+      "thing": obj(
+        ["id", "status"],
+        id=dict(leaf),
+        status=dict(leaf),
+        note=dict(leaf),
+        proof=dict(leaf),
+        nested=obj(["inner"], inner=dict(leaf)),
+        response_only=obj(["deep"], deep=dict(leaf)),
+      ),
+      "wrapped": {"allOf": [obj(["a"], a=dict(leaf)), obj([], b=dict(leaf))]},
+    }
+  }
+
+  def view(thing: dict, wrapped: list[dict]) -> dict:
+    return {"$defs": {"thing": thing, "wrapped": {"allOf": wrapped}}}
+
+  nested = obj(["inner"], inner=dict(leaf))
+  requests = {
+    "create": view(
+      obj([], note=dict(leaf), nested=nested, secret=dict(leaf)),
+      [obj(["a"], a=dict(leaf)), obj([])],
+    ),
+    "update": view(
+      obj(["id"], id=dict(leaf), note=dict(leaf), nested=nested),
+      [obj(["a"], a=dict(leaf)), obj([])],
+    ),
+    "complete": view(
+      obj(["id", "proof"], id=dict(leaf), proof=dict(leaf), nested=nested),
+      [obj(["a"], a=dict(leaf)), obj(["b"], b=dict(leaf))],
+    ),
+  }
+  main._annotate_request_requirements(response, requests)
+  thing = response["$defs"]["thing"]["properties"]
+  wrapped = response["$defs"]["wrapped"]["allOf"]
+  _check_eq(
+    "annotate_per_operation",
+    thing["id"].get("ucp_request"),
+    {"create": "omit", "update": "required", "complete": "required"},
+  )
+  _check_eq(
+    "annotate_response_only",
+    thing["status"].get("ucp_request"),
+    {"create": "omit", "update": "omit", "complete": "omit"},
+  )
+  _check_eq(
+    "annotate_request_required",
+    thing["proof"].get("ucp_request"),
+    {"create": "omit", "update": "omit", "complete": "required"},
+  )
+  _check(
+    "annotate_same_everywhere_left_alone",
+    "ucp_request" not in thing["nested"]
+    and "ucp_request" not in thing["nested"]["properties"]["inner"],
+    f"got {thing['nested']!r}",
+  )
+  _check(
+    "annotate_omitted_ancestor_says_nothing_about_children",
+    "ucp_request" not in thing["response_only"]["properties"]["deep"],
+    f"got {thing['response_only']!r}",
+  )
+  _check(
+    "annotate_response_omitted_field_not_added",
+    "secret" not in thing,
+    f"got {sorted(thing)!r}",
+  )
+  _check(
+    "annotate_all_of_branches_aligned",
+    "ucp_request" not in wrapped[0]["properties"]["a"]
+    and wrapped[1]["properties"]["b"].get("ucp_request")
+    == {"create": "omit", "update": "omit", "complete": "required"},
+    f"got {wrapped!r}",
+  )
+
+
+def test_annotated_schema_leaves_resolved_views_untouched() -> None:
+  """Annotating a schema does not leak into the cached response view."""
+  main = sys.modules["main"]
+  path = (
+    REPO_ROOT / "source" / "schemas" / "common" / "payment_ap2_mandate.json"
+  )
+
+  def annotated_fields(node: object) -> int:
+    if isinstance(node, dict):
+      own = 1 if "ucp_request" in node or "ucp_response" in node else 0
+      return own + sum(annotated_fields(v) for v in node.values())
+    if isinstance(node, list):
+      return sum(annotated_fields(v) for v in node)
+    return 0
+
+  annotated = main._resolve_schema_annotated(path)
+  _check("annotated_schema_has_annotations", annotated_fields(annotated) > 0)
+  _check_eq(
+    "annotated_schema_leaves_response_view_clean",
+    annotated_fields(main._resolve_schema(path, bundle=True)),
+    0,
+  )
+
+
+def test_request_requirements_only_added_to_response_view() -> None:
+  """Another view of a schema is rendered as resolved, without annotations."""
+  main = sys.modules["main"]
+  path = (
+    REPO_ROOT / "source" / "schemas" / "common" / "payment_ap2_mandate.json"
+  )
+  response = main._resolve_schema(path, bundle=True)
+  request = main._resolve_schema(path, "request", "complete", bundle=True)
+  _check(
+    "request_requirements_added_to_response_view",
+    main._with_request_requirements(path, response)
+    is main._resolve_schema_annotated(path),
+  )
+  _check(
+    "request_requirements_leave_request_view_alone",
+    main._with_request_requirements(path, request) is request,
+  )
+
+
+def test_extension_tables_match_authored_base_annotations(macros: dict) -> None:
+  """Fields an extension inherits read as the base schema authors them.
+
+  An extension definition composes a base schema (`allOf` with a `$ref`
+  to `checkout.json`). For every such definition in the schemas, the
+  rendered row of each inherited field is compared with the requirement
+  built from the base file's own `required`, `ucp_request` and
+  `ucp_response`, which never pass through the resolver. Fields the
+  extension redefines or requires itself are left to the other tests.
+  """
+  main = sys.modules["main"]
+  schemas = REPO_ROOT / "source" / "schemas"
+  conditional = re.compile(r"[;,] required (when|unless|conditionally)\b.*$")
+  checked = 0
+  mismatches = []
+  for path in sorted(schemas.rglob("*.json")):
+    document = main._load_json(path) or {}
+    vertical = path.relative_to(schemas).parts[0]
+    for name, definition in (document.get("$defs") or {}).items():
+      if not isinstance(definition, dict):
+        continue
+      members = [m for m in definition.get("allOf", []) if isinstance(m, dict)]
+      own = set()
+      for member in [definition, *members]:
+        own |= set(member.get("properties", {})) | set(
+          member.get("required", [])
+        )
+      table = None
+      for member in members:
+        ref = member.get("$ref", "")
+        if not ref.endswith(".json"):
+          continue
+        base = main._load_json((path.parent / ref).resolve())
+        if not base or not isinstance(base.get("properties"), dict):
+          continue
+        if table is None:
+          entity = f"{path.relative_to(schemas).as_posix()}#/$defs/{name}"
+          table = macros["extension_schema_fields"](entity, f"{vertical}/x")
+        for field, details in base["properties"].items():
+          got = _requirement_cell(table, field)
+          if field in own or not isinstance(details, dict) or got is None:
+            continue
+          want = main._field_requirement(
+            field,
+            details.get("ucp_request"),
+            base.get("required", []),
+            details.get("ucp_response"),
+          )
+          checked += 1
+          if conditional.sub("", got) != want:
+            mismatches.append(f"{entity}.{field}: got {got!r}, want {want!r}")
+  _check(
+    "extension_tables_match_authored_base_annotations",
+    checked > 300 and not mismatches,
+    f"checked {checked}; " + "; ".join(mismatches[:5]),
+  )
+
+
+def test_extension_tables_state_request_requirements(macros: dict) -> None:
+  """Tables rendered from a `$defs` entry keep per-operation requirements."""
+  cases = [
+    (
+      "payment_ap2_mandate.json#/$defs/ap2_with_checkout_mandate",
+      "payment/extensions/ap2-mandates",
+      "checkout_mandate",
+      "Optional; omitted on create & update, required on complete",
+    ),
+    (
+      "payment_ap2_mandate.json#/$defs/dev.ucp.shopping.checkout",
+      "payment/extensions/ap2-mandates",
+      "ap2",
+      "Optional; omitted on create & update, required on complete",
+    ),
+    (
+      "buyer_consent.json#/$defs/consent_purpose",
+      "shopping/extensions/buyer-consent",
+      "description",
+      "**Required**; omitted in requests",
+    ),
+    (
+      "buyer_consent.json#/$defs/consent_purpose",
+      "shopping/extensions/buyer-consent",
+      "links",
+      "Optional; omitted in requests",
+    ),
+    (
+      "buyer_consent.json#/$defs/consent_purpose",
+      "shopping/extensions/buyer-consent",
+      "granted",
+      "**Required**",
+    ),
+  ]
+  for entity, page, field, want in cases:
+    table = macros["extension_schema_fields"](entity, page)
+    name = entity.split("/")[-1]
+    _check_eq(
+      f"extension_table_requirement[{name}.{field}]",
+      _requirement_cell(table, field),
+      want,
+    )
+
+  # A field the response omits has no row: the table is the response.
+  table = macros["extension_schema_fields"](
+    "payment_ap2_mandate.json#/$defs/dev.ucp.shopping.checkout",
+    "payment/extensions/ap2-mandates",
+  )
+  _check_eq(
+    "extension_table_response_omitted_field_has_no_row",
+    _requirement_cell(table, "cart_id"),
+    None,
+  )
+
+
+def test_authored_table_reads_ucp_response(internals: dict) -> None:
+  """A schema rendered as authored reports response-side annotations."""
+  schema = {
+    "type": "object",
+    "required": ["token"],
+    "properties": {
+      "token": {"type": "string", "ucp_response": "omit"},
+      "summary": {
+        "type": "string",
+        "ucp_request": "omit",
+        "ucp_response": "required",
+      },
+      "name": {"type": "string"},
+    },
+  }
+  table = internals["_render_table_from_schema"](schema, "reference")
+  for field, want in (
+    ("token", "Omitted in responses; required in requests"),
+    ("summary", "**Required**; omitted in requests"),
+    ("name", "Optional"),
+  ):
+    _check_eq(
+      f"authored_table_requirement[{field}]",
+      _requirement_cell(table, field),
+      want,
+    )
+
+
+def test_corpus_def_tables_match_resolved_requirements(macros: dict) -> None:
+  """Every flat `$defs` table agrees with ucp-schema, operation by operation.
+
+  For each `extension_schema_fields` call on the spec pages whose
+  definition is a plain object, each field's Requirement cell is rebuilt
+  from the definition resolved directly for the response and for each
+  request operation, and compared with the rendered cell.
+  """
+  main = sys.modules["main"]
+  call_re = re.compile(
+    r"\{\{\s*extension_schema_fields\(\s*'([^']+\.json#/[^']+)'\s*,"
+    r"\s*'([^']+)'\s*\)\s*\}\}"
+  )
+  checked = 0
+  mismatches = []
+  for page in sorted((REPO_ROOT / "docs" / "specification").rglob("*.md")):
+    for entity, spec_file in call_re.findall(page.read_text(encoding="utf-8")):
+      file_part, pointer = entity.split("#", 1)
+      path = main.resolve_ref(
+        file_part, None, main._vertical_of_page(spec_file)
+      )
+      if path is None:
+        continue
+      views = {
+        op: main._resolve_json_pointer(
+          "#" + pointer, main._resolve_schema(path, direction, op, bundle=True)
+        )
+        for op, direction in (
+          ("read", "response"),
+          ("create", "request"),
+          ("update", "request"),
+          ("complete", "request"),
+        )
+      }
+      response = views.pop("read")
+      if (
+        not isinstance(response, dict)
+        or not isinstance(response.get("properties"), dict)
+        or {"allOf", "anyOf", "oneOf", "$ref"} & response.keys()
+        or not all(isinstance(view, dict) for view in views.values())
+      ):
+        continue
+      table = macros["extension_schema_fields"](entity, spec_file)
+      for field in response["properties"]:
+        request = {
+          op: main._local_requirement(view, field) for op, view in views.items()
+        }
+        want = main._field_requirement(
+          field, request, response.get("required", [])
+        )
+        got = _requirement_cell(table, field)
+        checked += 1
+        if got != want:
+          mismatches.append(f"{entity}.{field}: got {got!r}, want {want!r}")
+  _check(
+    "corpus_def_tables_match_resolved_requirements",
+    checked > 100 and not mismatches,
+    f"checked {checked}; " + "; ".join(mismatches[:5]),
+  )
+
+
 def main() -> int:
   """Run all tests and report. Exit 0 on pass, 1 on failure."""
   print("Running schema and header table tests...\n")
@@ -1980,6 +2414,14 @@ def main() -> int:
   test_base_def_inherits_root_title_except_ucp(macros)
   test_json_pointer_fragments()
   test_escaped_pointer_composition_renders_fields(macros)
+  test_field_requirement_cells()
+  test_annotate_request_requirements()
+  test_annotated_schema_leaves_resolved_views_untouched()
+  test_request_requirements_only_added_to_response_view()
+  test_extension_tables_match_authored_base_annotations(macros)
+  test_extension_tables_state_request_requirements(macros)
+  test_authored_table_reads_ucp_response(internals)
+  test_corpus_def_tables_match_resolved_requirements(macros)
   return _report()
 
 

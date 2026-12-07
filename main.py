@@ -61,6 +61,7 @@ within verticals (e.g. "Fulfillment") remain individually addressable.
 """
 
 import ast
+import copy
 import dataclasses
 import itertools
 import json
@@ -543,77 +544,83 @@ def _with_base_def_root_title(
   return node
 
 
-def _field_requirement(field_name, ucp_request, required_list):
+_REQUEST_OPS = ("create", "update", "complete")
+_REQUIREMENT_WORDS = {
+  "required": "required",
+  "optional": "optional",
+  "omit": "omitted",
+}
+
+
+def _field_requirement(
+  field_name, ucp_request, required_list, ucp_response=None
+):
   """Render the Requirement cell for a schema field.
 
-  The base ``required`` array defines the *response* requirement
-  (responses never omit a defined field, so a field is either
-  ``required`` or ``optional`` in responses). The ``ucp_request``
-  annotation overrides the *request* requirement — either a single
-  value applied to every request operation, or a per-operation map over
-  ``create``/``update``/``complete``. Request operations left
-  unannotated inherit the response requirement.
+  The base ``required`` array is the requirement in every direction. The
+  ``ucp_response`` annotation overrides it for responses and the
+  ``ucp_request`` annotation for requests — either a single value applied
+  to every request operation, or a per-operation map over
+  ``create``/``update``/``complete``. Request operations left unannotated
+  keep the base requirement.
 
-  The response requirement is the default: request operations that
-  share it are omitted from the cell, so only the *differences* are
-  spelled out. Returns a
-  Markdown string such as ``**Required**`` (same everywhere) or
-  ``**Required**; optional on update``.
+  The response requirement leads the cell and request operations that
+  share it are left out, so only the *differences* are spelled out:
+  ``**Required**`` (same everywhere), ``**Required**; optional on update``,
+  or ``Optional; omitted in requests``. A field the response omits leads
+  with that instead: ``Omitted in responses; required on create``.
   """
-  word = {"required": "required", "optional": "optional", "omit": "omitted"}
-  response = "required" if field_name in required_list else "optional"
-  base_disp = "**Required**" if response == "required" else "Optional"
+  word = _REQUIREMENT_WORDS
+  base = "required" if field_name in required_list else "optional"
+  if isinstance(ucp_response, dict):
+    ucp_response = ucp_response.get("read")
+  response = ucp_response if ucp_response in word else base
+  base_disp = {
+    "required": "**Required**",
+    "optional": "Optional",
+    "omit": "Omitted in responses",
+  }[response]
 
-  if ucp_request is None:
+  # Requirement per request operation; a transition renders as its own text.
+  request = {}
+  for op in _REQUEST_OPS:
+    val = ucp_request.get(op) if isinstance(ucp_request, dict) else ucp_request
+    if isinstance(val, dict) and "transition" in val:
+      transition = val["transition"]
+      from_state = transition.get("from")
+      to_state = transition.get("to")
+      request[op] = (
+        f"transitioning from {word.get(from_state, from_state)}"
+        f" to {word.get(to_state, to_state)}"
+      )
+    elif isinstance(val, str):
+      request[op] = word.get(val, val)
+    else:
+      request[op] = word[base]
+
+  # Only keep operations whose requirement differs from the response; the
+  # rest share it and would be redundant to spell out.
+  diff_request = {
+    op: val for op, val in request.items() if val != word[response]
+  }
+  if not diff_request:
     return base_disp
+  if len(diff_request) == len(_REQUEST_OPS) and len(set(request.values())) == 1:
+    return f"{base_disp}; {request['create']} in requests"
 
-  if isinstance(ucp_request, str):
-    if ucp_request == response:
-      return base_disp
-    return f"{base_disp}; {word.get(ucp_request, ucp_request)} in requests"
-
-  if isinstance(ucp_request, dict):
-    # Only keep operations whose requirement differs from the response
-    # default; the rest inherit it and would be redundant to spell out.
-    diff_request = {}
-    for op in ("create", "update", "complete"):
-      val = ucp_request.get(op)
-      if val:
-        disp_val = None
-        if isinstance(val, str):
-          if val != response:
-            disp_val = word.get(val, val)
-        elif isinstance(val, dict) and "transition" in val:
-          transition = val["transition"]
-          to_state = transition.get("to")
-          from_state = transition.get("from")
-          from_disp = word.get(from_state, from_state)
-          to_disp = word.get(to_state, to_state)
-          disp_val = f"transitioning from {from_disp} to {to_disp}"
-
-        if disp_val:
-          diff_request[op] = disp_val
-
-    if not diff_request:
-      return base_disp
-
-    # Group adjacent request operations that share a requirement value so the
-    # cell stays compact (e.g. "required on create & update").
-    groups = []  # list of (value, [ops]) preserving operation order
-    for op in ("create", "update", "complete"):
-      if op not in diff_request:
-        continue
-      val = diff_request[op]
-      if groups and groups[-1][0] == val:
-        groups[-1][1].append(op)
-      else:
-        groups.append((val, [op]))
-    clauses = [f"{val} on {' & '.join(ops)}" for val, ops in groups]
-    if not clauses:
-      return base_disp
-    return f"{base_disp}; {', '.join(clauses)}"
-
-  return base_disp
+  # Group adjacent request operations that share a requirement value so the
+  # cell stays compact (e.g. "required on create & update").
+  groups = []  # list of (value, [ops]) preserving operation order
+  for op in _REQUEST_OPS:
+    if op not in diff_request:
+      continue
+    val = diff_request[op]
+    if groups and groups[-1][0] == val:
+      groups[-1][1].append(op)
+    else:
+      groups.append((val, [op]))
+  clauses = [f"{val} on {' & '.join(ops)}" for val, ops in groups]
+  return f"{base_disp}; {', '.join(clauses)}"
 
 
 def _dedupe_table_rows(
@@ -833,6 +840,102 @@ def _resolve_schema(
   data = json.loads(result.stdout)
   _resolved_schema_cache[cache_key] = data
   return data
+
+
+def _local_requirement(node: Any, name: str) -> str:
+  """Return how a resolved object schema `node` requires property `name`."""
+  if not isinstance(node, dict) or name not in node.get("properties", {}):
+    return "omit"
+  return "required" if name in node.get("required", []) else "optional"
+
+
+def _annotate_request_requirements(response: Any, requests: dict) -> None:
+  """Restore `ucp_request`/`ucp_response` on a resolved response schema.
+
+  ucp-schema applies the annotations and strips them, so a bundled schema
+  no longer says how a field behaves in requests. `requests` maps each
+  request operation to the same schema resolved for it; walking the views
+  in parallel, each property whose requirement differs between them gets
+  the annotation that `_field_requirement` renders. A property the
+  response omits is not added: the table stays a table of the response.
+
+  A view without the enclosing object (an ancestor is omitted there) says
+  nothing about its properties and is left out.
+  """
+  if isinstance(response, list):
+    for index, item in enumerate(response):
+      _annotate_request_requirements(
+        item,
+        {
+          op: view[index]
+          for op, view in requests.items()
+          if isinstance(view, list) and index < len(view)
+        },
+      )
+    return
+  if not isinstance(response, dict):
+    return
+  requests = {op: v for op, v in requests.items() if isinstance(v, dict)}
+
+  for key, value in response.items():
+    if key != "properties":
+      _annotate_request_requirements(
+        value, {op: view.get(key) for op, view in requests.items()}
+      )
+  properties = response.get("properties")
+  if not isinstance(properties, dict):
+    return
+
+  views = {op: view.get("properties", {}) for op, view in requests.items()}
+  for name, details in properties.items():
+    if not isinstance(details, dict):
+      continue
+    in_request = {
+      op: _local_requirement(view, name) for op, view in requests.items()
+    }
+    in_response = details.get("ucp_response") or _local_requirement(
+      response, name
+    )
+    if any(value != in_response for value in in_request.values()):
+      details["ucp_request"] = in_request
+    _annotate_request_requirements(
+      details, {op: view.get(name) for op, view in views.items()}
+    )
+
+
+def _resolve_schema_annotated(schema_path: str | Path) -> dict[str, Any] | None:
+  """Bundle a schema as a response, keeping its request requirements.
+
+  The result is the bundled response view with the `ucp_request` and
+  `ucp_response` annotations of `_annotate_request_requirements`, so a
+  table rendered from it states each field's requirement per operation.
+  """
+  cache_key = f"{Path(schema_path).resolve()}:annotated"
+  if cache_key not in _resolved_schema_cache:
+    annotated = copy.deepcopy(_resolve_schema(schema_path, bundle=True))
+    _annotate_request_requirements(
+      annotated,
+      {
+        op: _resolve_schema(schema_path, "request", op, bundle=True)
+        for op in _REQUEST_OPS
+      },
+    )
+    _resolved_schema_cache[cache_key] = annotated
+  return _resolved_schema_cache[cache_key]
+
+
+def _with_request_requirements(
+  schema_path: str | Path, bundled: dict[str, Any] | None
+) -> dict[str, Any] | None:
+  """Return the annotated form of a bundled response view.
+
+  `bundled` is returned as it is when it is any other view of the schema
+  (one request operation, say): that view already is what the caller
+  asked to show.
+  """
+  if bundled is not _resolve_schema(schema_path, bundle=True):
+    return bundled
+  return _resolve_schema_annotated(schema_path)
 
 
 def _resolve_schema_bundled(
@@ -2392,6 +2495,9 @@ def define_env(env):
         ucp_annotation = (
           details.get("ucp_request") if isinstance(details, dict) else None
         )
+        ucp_response = (
+          details.get("ucp_response") if isinstance(details, dict) else None
+        )
 
         ref = _branch_ref(details)
 
@@ -2495,7 +2601,7 @@ def define_env(env):
 
         # --- Handle Requirement (per request op + response) ---
         requirement = _field_requirement(
-          field_name, ucp_annotation, required_list
+          field_name, ucp_annotation, required_list, ucp_response
         )
 
         md.append(f"| {field_name} | {f_type} | {requirement} | {desc} |")
@@ -2556,6 +2662,10 @@ def define_env(env):
         f"Definition '{pointer}' not found in '{full_path}'"
         f"{get_error_context()}"
       )
+    # The response view no longer says how a field behaves in requests;
+    # put that back so the Requirement column can state it.
+    bundled = _with_request_requirements(full_path, bundled)
+    embedded_schema_data = _resolve_json_pointer(pointer, bundled)
     # Resolve internal refs (like #/$defs/base) against the bundled root.
     embedded_schema_data = _resolve_internal_all_of(
       embedded_schema_data, bundled
