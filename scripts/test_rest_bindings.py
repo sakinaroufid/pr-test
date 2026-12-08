@@ -90,6 +90,12 @@ def test_create_operations_declare_both_outcomes() -> None:
       if "201" not in responses:
         continue
       found += 1
+      # Consumers such as reference/ read the first response as the success.
+      _check(
+        f"create_declares_201_first[{op_id}]",
+        next(iter(responses)) == "201",
+        str(list(responses)),
+      )
       ok_200 = _schema_ref(responses.get("200", {})) == ERROR_RESPONSE_REF
       _check(f"create_declares_200_error_envelope[{op_id}]", ok_200)
       r201 = _schema_ref(responses["201"]) or ""
