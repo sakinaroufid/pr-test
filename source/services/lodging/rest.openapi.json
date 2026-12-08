@@ -111,7 +111,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/booking"
+                  "$ref": "#/components/schemas/booking_session_response"
                 }
               }
             }

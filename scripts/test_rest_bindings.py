@@ -94,9 +94,8 @@ def test_create_operations_declare_both_outcomes() -> None:
       _check(f"create_declares_200_error_envelope[{op_id}]", ok_200)
       r201 = _schema_ref(responses["201"]) or ""
       _check(
-        f"create_201_is_resource_not_union[{op_id}]",
-        r201.startswith("#/components/schemas/")
-        and not r201.endswith("_response"),
+        f"create_201_is_resource_or_error_union[{op_id}]",
+        r201.startswith("#/components/schemas/") and r201.endswith("_response"),
         r201,
       )
       same_headers = set(responses["201"].get("headers", {})) == set(
