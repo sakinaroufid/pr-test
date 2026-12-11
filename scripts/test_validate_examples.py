@@ -561,6 +561,63 @@ def test_extract_blocks() -> None:
     f"got {blocks!r}",
   )
 
+  # Attributes after the language do not hide a json fence
+  md = "```json {.yaml .no-copy}\n{}\n```\n"
+  blocks = v.extract_blocks(_write_md(md))
+  _check(
+    "extract_json_fence_with_attributes_yielded",
+    len(blocks) == 1 and blocks[0]["annotation"] is None,
+    f"got {blocks!r}",
+  )
+
+  # ...and the fence's close is not read as the opening of a new fence,
+  # which would swallow the block that follows
+  md = (
+    '<!-- ucp:example skip reason="x" -->\n'
+    "```json {.yaml .no-copy}\n{}\n```\n"
+    "\n"
+    "<!-- ucp:example schema=foo -->\n"
+    "```json\n{}\n```\n"
+  )
+  blocks = v.extract_blocks(_write_md(md))
+  _check(
+    "extract_block_after_attribute_fence_yielded",
+    len(blocks) == 2
+    and blocks[0]["annotation"].get("skip") is True
+    and blocks[1]["annotation"]["schema"] == "foo",
+    f"got {blocks!r}",
+  )
+
+  # Attributes on a non-json fence leave it a non-json fence
+  md = (
+    "```text {.no-copy}\n"
+    "<!-- ucp:example schema=ignored -->\n"
+    "```\n"
+    "\n"
+    '<!-- ucp:example skip reason="x" -->\n'
+    "```json\n{}\n```\n"
+  )
+  blocks = v.extract_blocks(_write_md(md))
+  _check(
+    "extract_annotation_inside_attribute_fence_ignored",
+    len(blocks) == 1 and blocks[0]["annotation"].get("skip") is True,
+    f"got {blocks!r}",
+  )
+
+  # A line that starts with an inline code span is prose, not a fence
+  md = (
+    "```x``` is an inline code span.\n"
+    "\n"
+    '<!-- ucp:example skip reason="x" -->\n'
+    "```json\n{}\n```\n"
+  )
+  blocks = v.extract_blocks(_write_md(md))
+  _check(
+    "extract_inline_code_span_line_is_not_a_fence",
+    len(blocks) == 1 and blocks[0]["annotation"].get("skip") is True,
+    f"got {blocks!r}",
+  )
+
 
 def test_reads_are_utf8() -> None:
   """Docs are UTF-8 whatever the locale of the machine reading them."""
@@ -1105,6 +1162,60 @@ def test_extension_validation() -> None:
     result.status == "ok",
     f"got {result.status}: {result.message}",
   )
+
+
+def test_ap2_checkout_mandate_format() -> None:
+  """checkout_mandate accepts every credential form AP2 allows.
+
+  The old pattern allowed dots only in the issuer JWT, so it rejected any
+  SD-JWT+kb (the KB-JWT has dots) and any delegated chain. The schema has no
+  pattern now; the business verifies the credential per the AP2 spec. Each
+  form goes through the validator the way a complete request carries it.
+  """
+  if not _has_ucp_schema():
+    _check(
+      "checkout_mandate_format",
+      False,
+      "SKIPPED: ucp-schema binary not on PATH",
+    )
+    return
+
+  j = "eyJh.eyJz.SIG"  # a JWT: three base64url parts with dots
+  d = "WyJzYWx0Il0"  # a disclosure: one base64url segment, no dots
+
+  forms = [
+    (f"{j}~{j}", "SD-JWT+kb, zero disclosures"),
+    (f"{j}~{d}~{j}", "SD-JWT+kb, one disclosure"),
+    (f"{j}~{d}~{d}~{j}", "SD-JWT+kb, many disclosures"),
+    (f"{j}~{d}~", "SD-JWT without key binding"),
+    (f"{j}~{d}~~{j}~{d}~{j}", "delegated SD-JWT chain"),
+  ]
+
+  def complete_request(mandate: str) -> str:
+    return (
+      "<!-- ucp:example schema=shopping/checkout op=complete"
+      " direction=request target=$.ap2 -->\n"
+      f'```json\n{{ "checkout_mandate": {mandate} }}\n```\n'
+    )
+
+  for value, why in forms:
+    result = _process(complete_request(json.dumps(value)))
+    _check(
+      f"checkout_mandate_validates[{why}]",
+      result.status == "ok",
+      f"got {result.status}: {result.message}",
+    )
+
+  # The schema still requires a non-empty string.
+  for mandate, why in [('""', "empty string"), ("42", "not a string")]:
+    result = _process(complete_request(mandate))
+    _check(
+      f"checkout_mandate_rejects[{why}]",
+      result.status == "fail"
+      and "extension common/payment_ap2_mandate:" in result.message
+      and "/ap2/checkout_mandate" in result.message,
+      f"got {result.status}: {result.message}",
+    )
 
 
 def test_checkout_item_source_process_block() -> None:
@@ -1828,6 +1939,7 @@ def main() -> int:
   test_schema_cache_failure_can_retry()
   test_process_block_integration()
   test_extension_validation()
+  test_ap2_checkout_mandate_format()
   test_checkout_item_source_process_block()
   test_checkout_item_source()
   return _report()
