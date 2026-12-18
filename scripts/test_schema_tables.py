@@ -1973,6 +1973,41 @@ def test_escaped_pointer_composition_renders_fields(macros: dict) -> None:
 # -----------------------------------------------------------
 
 
+def test_create_operation_renders_response_table(macros: dict) -> None:
+  """A create operation's Response section documents the created resource.
+
+  The operation declares 201 for the resource-or-error result and 200 for the
+  error envelope returned when nothing was created. The section must come
+  from the 201, so it names the resource, not only the error envelope.
+  """
+  table = macros["method_fields"](
+    "create_checkout",
+    "shopping/rest.openapi.json",
+    "shopping/checkout",
+    io_type="response",
+  )
+  _check(
+    "create_operation_response_names_resource",
+    "[Checkout](" in table,
+    table.strip().splitlines()[0][:160] if table.strip() else "(empty)",
+  )
+
+
+def test_create_operation_renders_response_headers(macros: dict) -> None:
+  """A page built from a create operation lists the signed response headers."""
+  table = macros["header_fields"](
+    "create_checkout", "shopping/rest.openapi.json"
+  )
+  _check(
+    "create_operation_response_headers_listed",
+    "Response Headers" in table
+    and all(
+      h in table for h in ("Signature", "Signature-Input", "Content-Digest")
+    ),
+    "response header table missing or incomplete",
+  )
+
+
 def main() -> int:
   """Run all tests and report. Exit 0 on pass, 1 on failure."""
   print("Running schema and header table tests...\n")
@@ -2009,6 +2044,8 @@ def main() -> int:
   test_extension_fields_direction_selects_view(macros)
   test_json_pointer_fragments()
   test_escaped_pointer_composition_renders_fields(macros)
+  test_create_operation_renders_response_table(macros)
+  test_create_operation_renders_response_headers(macros)
   return _report()
 
 
